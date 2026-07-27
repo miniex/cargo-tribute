@@ -138,7 +138,7 @@ file = "licenses-extra/weird.txt"
 
 ## How a license is chosen
 
-Each crate's SPDX expression is evaluated against `accepted` (which is also the OR preference order): for `A OR B` it picks the preferred accepted license, for `A AND B` it keeps both. Legacy `/`-separated expressions (`MIT/Apache-2.0`) are accepted, and an or-later `+` suffix is treated as its base license (`GPL-2.0+` matches an accepted `GPL-2.0`, and attributes that text). A crate whose expression cannot be satisfied from the accepted set is a hard error.
+Each crate's SPDX expression is evaluated against `accepted` (which is also the OR preference order): for `A OR B` it picks the preferred accepted license, for `A AND B` it keeps both. One exception to the preference order: when one side of an `OR` is a subset of the other, the subset wins, since it is strictly less to comply with (`(MIT AND Apache-2.0) OR Apache-2.0` is Apache-2.0 alone). Legacy `/`-separated expressions (`MIT/Apache-2.0`) are accepted, and an or-later `+` suffix is treated as its base license (`GPL-2.0+` matches an accepted `GPL-2.0`, and attributes that text). A crate whose expression cannot be satisfied from the accepted set is a hard error.
 
 An `accepted` entry can also be a pairing like `"GPL-2.0-only WITH Classpath-exception-2.0"`, which allows exactly that combination without accepting the bare license. A `[[exception]]` entry allows extra licenses for one named crate only; they lose the OR preference to globally accepted ones. When `accepted` is set explicitly, an entry that no dependency's expression references is warned about, so a stale allowlist stays visible.
 
@@ -152,7 +152,7 @@ Code the crate graph can't see -- C sources vendored in a `-sys` crate, a bundle
 
 crates.io license metadata is occasionally wrong -- a crate declares `BSD-2-Clause` but ships an extra license file. `cargo tribute --audit` scans each dependency's bundled license files, matches them against the SPDX corpus, and reports files whose best match is not covered by the crate's declared expression. It is advisory only: findings do not fail the run, and near-identical corpus texts (Apache-2.0 vs Pixar) are not reported when the declared license matches about as well.
 
-It also reports crates that ship no license file at all, which is why no copyright notice could be harvested for them: named individually when the crate declares no `authors` either (nothing could be attributed), and as a count for the rest (the attribution falls back to `authors`, which is not a notice).
+It also reports crates it could harvest no copyright notice from -- either they ship no license file, or the one they ship has no `Copyright` line (`winnow` ships an MIT text without its header). MIT and BSD ask for that notice itself, so this is a real gap: the crates that declare no `authors` either are named with the cause, and the rest are counted (the attribution falls back to `authors`, which is not a notice).
 
 `--audit` is behind the opt-in `audit` cargo feature (it pulls in text-detection dependencies). The prebuilt release binaries ship with it; a source install needs `cargo install cargo-tribute --features audit`. The same text detection sharpens one other message: in a build with the feature, a crate whose `license` field is missing has the SPDX id its shipped file matches named in the error, together with the `[[clarify]]` entry to paste.
 

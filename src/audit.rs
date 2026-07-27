@@ -1,7 +1,7 @@
-//! --audit: compare each crate's declared license against the license files it
-//! actually ships (spdx text detection). advisory only, never gates.
+//! --audit: license files that do not match the crate's declared expression, and crates
+//! with no copyright notice to reproduce (spdx text detection). advisory only, never gates.
 
-use crate::harvest::attribution_files;
+use crate::harvest::{attribution_files, copyright_lines};
 use crate::policy::license_name;
 use cargo_metadata::{Package, PackageId};
 use spdx::detection::{Store, TextData};
@@ -44,35 +44,39 @@ struct Scan {
     findings: Vec<String>,
     scanned: usize,
     no_license_file: bool, // shipped none at all
+    no_copyright: bool,    // no Copyright line in any file it ships
 }
 
-// crates shipping no license file. with `authors` the manifest still has a fallback;
-// without one there is nothing to attribute, so name those and only count the rest.
-fn bare_sections(scans: &[Scan], work: &[(&Package, Option<&str>)]) -> String {
-    let bare: Vec<(&Package, bool)> = scans
-        .iter()
-        .zip(work)
-        .filter(|(s, _)| s.no_license_file)
-        .map(|(_, (pkg, _))| (*pkg, !pkg.authors.is_empty()))
-        .collect();
-    if bare.is_empty() {
+// crates with no copyright line to reproduce. `authors` is at least a fallback, so name
+// the ones without even that and count the rest.
+fn notice_gaps(scans: &[Scan], work: &[(&Package, Option<&str>)]) -> String {
+    let gaps: Vec<(&Package, &Scan)> =
+        scans.iter().zip(work).filter(|(s, _)| s.no_copyright).map(|(s, (pkg, _))| (*pkg, s)).collect();
+    if gaps.is_empty() {
         return String::new();
     }
-    let (with_authors, nothing): (Vec<_>, Vec<_>) = bare.iter().partition(|(_, has_authors)| *has_authors);
+    let (with_authors, nothing): (Vec<_>, Vec<_>) = gaps.iter().partition(|(pkg, _)| !pkg.authors.is_empty());
     let mut out = String::new();
     if !nothing.is_empty() {
-        let list = nothing.iter().map(|(p, _)| format!("{} {}", p.name, p.version)).collect::<Vec<_>>().join("\n  ");
+        // the two causes need different fixes upstream, so say which.
+        let list = nothing
+            .iter()
+            .map(|(p, s)| {
+                let why = if s.no_license_file { "ships no license file" } else { "no Copyright line in it" };
+                format!("{} {} ({why})", p.name, p.version)
+            })
+            .collect::<Vec<_>>()
+            .join("\n  ");
         out.push_str(&format!(
-            "\naudit: {} crates ship no license file and declare no authors, so nothing could be \
-             attributed for them:\n  {list}",
+            "\naudit: {} crates have no copyright notice to reproduce and declare no authors:\n  {list}",
             nothing.len()
         ));
     }
     if !with_authors.is_empty() {
         // a count only: common enough that a list would drown the mismatches.
         out.push_str(&format!(
-            "\naudit: another {} crates ship no license file; the attribution falls back to their \
-             `authors` metadata, which is not a copyright notice.",
+            "\naudit: another {} have none either; the attribution falls back to their `authors` \
+             metadata, which is not a copyright notice.",
             with_authors.len()
         ));
     }
@@ -95,8 +99,11 @@ fn scan_pkg(store: &Store, pkg: &Package, declared: Option<&str>) -> Scan {
                 .collect()
         })
         .unwrap_or_default();
-    let mut scan = Scan { findings: Vec::new(), scanned: 0, no_license_file: true };
+    let mut scan = Scan { findings: Vec::new(), scanned: 0, no_license_file: true, no_copyright: true };
+    let mut holders = BTreeSet::new();
     for (fname, text, is_notice) in attribution_files(pkg) {
+        // a NOTICE is not a license text to match, but its copyright lines still count.
+        copyright_lines(&text, &mut holders);
         if is_notice {
             continue;
         }
@@ -123,6 +130,7 @@ fn scan_pkg(store: &Store, pkg: &Package, declared: Option<&str>) -> Scan {
             declared.unwrap_or("<none>")
         ));
     }
+    scan.no_copyright = holders.is_empty();
     scan
 }
 
@@ -149,11 +157,11 @@ pub fn run_audit(
             .zip(&chunks)
             .flat_map(|(h, chunk)| {
                 // a panic here is a bug, but the vec must stay aligned with `work`:
-                // bare_sections pairs scans with packages by index.
+                // notice_gaps pairs scans with packages by index.
                 h.join().unwrap_or_else(|_| {
                     eprintln!("cargo-tribute: warning: an audit worker panicked; its crates were not scanned");
                     (0..chunk.len())
-                        .map(|_| Scan { findings: Vec::new(), scanned: 0, no_license_file: false })
+                        .map(|_| Scan { findings: Vec::new(), scanned: 0, no_license_file: false, no_copyright: false })
                         .collect()
                 })
             })
@@ -168,8 +176,8 @@ pub fn run_audit(
         let joined = findings.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  ");
         format!("audit: {} possible mismatches (advisory only):\n  {joined}", findings.len())
     };
-    // no license file means no copyright notice to reproduce, which MIT/BSD ask for. after
-    // the mismatches: it is a gap in what the crate ships, not wrong metadata.
-    out.push_str(&bare_sections(&scans, &work));
+    // MIT/BSD ask for the notice itself and some crates ship none to find. after the
+    // mismatches: a gap in what the crate ships, not wrong metadata.
+    out.push_str(&notice_gaps(&scans, &work));
     out
 }

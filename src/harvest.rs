@@ -64,7 +64,7 @@ pub fn harvest_extras(pkg: &Package) -> Extras {
 }
 
 // "Copyright ..." lines from a license or notice file, whitespace-normalized.
-fn copyright_lines(text: &str, out: &mut BTreeSet<String>) {
+pub fn copyright_lines(text: &str, out: &mut BTreeSet<String>) {
     // fill-in-the-blank template lines (the Apache-2.0 appendix, MIT boilerplate)
     // name nobody.
     const PLACEHOLDERS: &[&str] = &[

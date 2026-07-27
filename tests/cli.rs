@@ -909,14 +909,19 @@ fn audit_flags_a_mismatched_license_file() {
     assert!(report.contains("matches MIT"), "report:\n{report}");
     assert!(report.contains("declared license is 'Zlib'"), "report:\n{report}");
 
-    // no license file means no copyright notice; with no authors either, there is nothing
-    // to attribute at all.
-    fs::remove_file(dir.join("dep/LICENSE")).unwrap();
+    // a license file with no Copyright line leaves nothing to reproduce (the winnow case).
+    write(&dir.join("dep/LICENSE"), "Permission is hereby granted, free of charge...\n");
     let out = tribute(&manifest_path, &["--audit"]);
     assert!(out.status.success());
     let report = String::from_utf8_lossy(&out.stdout);
-    assert!(report.contains("ship no license file and declare no authors"), "report:\n{report}");
-    assert!(report.contains("dep 1.0.0"), "report:\n{report}");
+    assert!(report.contains("no copyright notice to reproduce"), "report:\n{report}");
+    assert!(report.contains("dep 1.0.0 (no Copyright line in it)"), "report:\n{report}");
+
+    // no license file is the other cause, and says so.
+    fs::remove_file(dir.join("dep/LICENSE")).unwrap();
+    let out = tribute(&manifest_path, &["--audit"]);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("dep 1.0.0 (ships no license file)"), "report:\n{report}");
 
     fs::remove_dir_all(&dir).ok();
 }

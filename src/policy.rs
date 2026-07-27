@@ -33,7 +33,7 @@ pub fn exceptions_for(expr: &spdx::Expression, chosen: &BTreeSet<String>) -> Vec
 }
 
 // walk the SPDX expression (postfix) to the licenses we attribute, or None if the
-// accepted set can't cover it. OR keeps the preferred operand, AND unions both, an
+// accepted set can't cover it. OR keeps one operand (see combine), AND unions both, an
 // unaccepted leaf is None.
 pub fn choose(expr: &spdx::Expression, accepted: &[Accept]) -> Option<BTreeSet<String>> {
     let mut stack: Vec<Option<BTreeSet<String>>> = Vec::new();
@@ -72,6 +72,10 @@ fn combine(
             _ => None,
         },
         Operator::Or => match (a, b) {
+            // a subset is strictly less to comply with, so it beats the accepted order:
+            // "(MIT AND Apache-2.0) OR Apache-2.0" is Apache-2.0 alone.
+            (Some(x), Some(y)) if x.is_subset(&y) => Some(x),
+            (Some(x), Some(y)) if y.is_subset(&x) => Some(y),
             (Some(x), Some(y)) => Some(if best(&x, accepted) <= best(&y, accepted) { x } else { y }),
             (Some(x), None) | (None, Some(x)) => Some(x),
             (None, None) => None,
@@ -108,6 +112,15 @@ mod tests {
     #[test]
     fn and_unions_both() {
         assert_eq!(pick("(MIT OR Apache-2.0) AND Unicode-3.0"), Some(vec!["MIT".into(), "Unicode-3.0".into()]));
+    }
+
+    #[test]
+    fn or_prefers_a_subset_over_the_accepted_order() {
+        // taking both would add MIT for nothing.
+        assert_eq!(pick("(MIT AND Apache-2.0) OR Apache-2.0"), Some(vec!["Apache-2.0".into()]));
+        assert_eq!(pick("Apache-2.0 OR (Apache-2.0 AND MIT)"), Some(vec!["Apache-2.0".into()]));
+        // neither is a subset, so the accepted order decides (MIT is first).
+        assert_eq!(pick("(MIT AND Unicode-3.0) OR Apache-2.0"), Some(vec!["MIT".into(), "Unicode-3.0".into()]));
     }
 
     #[test]

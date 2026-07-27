@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `skip` in tribute.toml drops crates from the attribution by name, with a trailing `*` for a prefix (`skip = ["mycorp-*"]`). It covers first-party code that *is* published to crates.io, which `skip-private` cannot recognize; like `skip-private`, the skipped crates' own dependencies are still walked and attributed. A `skip` entry matching no crate warns, like the other policy entries.
 - `features`, `all-features`, `no-default-features`, and `filter-platform` can be set in tribute.toml. The flags that shape the resolve had to be repeated on every command line, so a `cargo tribute --all-features` write and a plain `cargo tribute --check` in CI disagreed about the tree and the check failed. Command-line flags and config entries union.
 - `--include-dev`, `--include-build`, `--skip-private`, and `--skip-proc-macros` turn the config booleans of the same name on for one run, so a one-off view needs no config edit.
-- `--audit` reports crates that ship no license file at all, which is why no copyright notice could be harvested: named individually when the crate declares no `authors` either (nothing could be attributed), and as a count otherwise.
+- `--audit` reports crates it could harvest no copyright notice from -- no license file, or one with no `Copyright` line (`winnow` ships an MIT text without its header). MIT and BSD ask for that notice itself, so the crates that declare no `authors` either are named with the cause, and the rest are counted.
 - The `--json` report carries a `schema` number and the tool name and version, so a consumer can refuse a shape it does not know.
 - `rust-version = "1.91"` (set by the dependencies -- `cargo-platform` via `cargo_metadata` -- not by this crate's edition). An older toolchain now says so up front instead of failing deep in a dependency, and CI checks the declared version still builds.
 
@@ -23,6 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Fixed
 
+- An `OR` whose one side is a subset of the other now resolves to the subset, whatever the `accepted` order says: `(MIT AND Apache-2.0) OR Apache-2.0` took on MIT as well, for nothing. Where neither side is a subset the preference order still decides.
 - A `LICENSES/<id>.txt` covering the project's own sources is no longer deleted. Orphan cleanup removes any SPDX-named text no dependency uses, so in a REUSE project a hand-placed `LICENSES/Apache-2.0.txt` was deleted by a run and then failed the next `--check` with exit 2 when restored.
 
 ## [0.9.0] - 2026-07-16

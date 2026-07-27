@@ -130,8 +130,8 @@ struct Cli {
     #[arg(long)]
     check: bool,
 
-    /// compare declared licenses against the license files the crates actually ship
-    /// (advisory report; never fails)
+    /// compare declared licenses against the files crates ship, and report crates with no
+    /// copyright notice to reproduce (advisory report; never fails)
     #[arg(long)]
     audit: bool,
 
