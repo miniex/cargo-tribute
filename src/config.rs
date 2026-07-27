@@ -23,6 +23,14 @@ struct Config {
     skip_private: Option<bool>,
     #[serde(rename = "skip-proc-macros")]
     skip_proc_macros: Option<bool>,
+    skip: Option<Vec<String>>,
+    features: Option<Vec<String>>,
+    #[serde(rename = "all-features")]
+    all_features: Option<bool>,
+    #[serde(rename = "no-default-features")]
+    no_default_features: Option<bool>,
+    #[serde(rename = "filter-platform")]
+    filter_platform: Option<Vec<String>>,
     manifest: Option<String>,
     #[serde(rename = "licenses-dir")]
     licenses_dir: Option<String>,
@@ -111,6 +119,16 @@ impl Accept {
     }
 }
 
+// `cargo metadata` flags a run forwards. settable here so a write and the --check that
+// gates it resolve the same tree without repeating flags on both command lines.
+#[derive(Default)]
+pub struct CargoFlags {
+    pub features: Vec<String>,
+    pub all_features: bool,
+    pub no_default_features: bool,
+    pub filter_platform: Vec<String>,
+}
+
 pub struct Settings {
     pub accepted: Vec<Accept>,
     pub accepted_explicit: bool, // came from tribute.toml, not the built-in default
@@ -118,6 +136,8 @@ pub struct Settings {
     pub include_build: bool,
     pub skip_private: bool,     // skip deps not from crates.io (path/git/alt registry)
     pub skip_proc_macros: bool, // skip proc-macro crates and their compile-time subtree
+    pub skip: Vec<String>,      // crate names (trailing `*` wildcard) not attributed
+    pub cargo: CargoFlags,
     pub clarify: Vec<Clarify>,
     pub exception: Vec<Exception>,
     pub extra: Vec<Extra>,
@@ -194,6 +214,13 @@ pub fn load_settings(root: &Utf8Path) -> Result<Settings, String> {
         include_build: cfg.include_build.unwrap_or(false),
         skip_private: cfg.skip_private.unwrap_or(false),
         skip_proc_macros: cfg.skip_proc_macros.unwrap_or(false),
+        skip: cfg.skip.unwrap_or_default(),
+        cargo: CargoFlags {
+            features: cfg.features.unwrap_or_default(),
+            all_features: cfg.all_features.unwrap_or(false),
+            no_default_features: cfg.no_default_features.unwrap_or(false),
+            filter_platform: cfg.filter_platform.unwrap_or_default(),
+        },
         clarify: cfg.clarify.unwrap_or_default(),
         exception: cfg.exception.unwrap_or_default(),
         extra: cfg.extra.unwrap_or_default(),
@@ -234,6 +261,15 @@ pub fn policy_matches(name: &str, version_req: Option<&str>, pkg: &str, version:
 
 fn clarify_matches(c: &Clarify, name: &str, version: &Version) -> bool {
     policy_matches(&c.name, c.version.as_deref(), name, version)
+}
+
+// a `skip` entry: an exact crate name, or a `mycorp-*` prefix so a family is one line.
+// only a trailing `*` is special; crate names cannot contain one, so nothing to escape.
+pub fn skip_matches(pattern: &str, name: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => pattern == name,
+    }
 }
 
 // warn when a policy entry is not a known SPDX id. a LicenseRef-* name is not in
@@ -310,6 +346,17 @@ mod tests {
         assert_eq!(clarify_expr(&c, "foo", &v("1.4.0")), Some("BSD-3-Clause")); // and 1.4.0 (caret req)
         assert_eq!(clarify_expr(&c, "foo", &v("2.0.0")), None); // out of req range
         assert_eq!(clarify_expr(&c, "bar", &v("1.0.0")), None); // name mismatch
+    }
+
+    #[test]
+    fn skip_matches_exact_names_and_prefix_wildcards() {
+        assert!(skip_matches("mycorp-core", "mycorp-core"));
+        assert!(!skip_matches("mycorp-core", "mycorp-core-extra"));
+        assert!(skip_matches("mycorp-*", "mycorp-core"));
+        assert!(skip_matches("mycorp-*", "mycorp-"));
+        assert!(!skip_matches("mycorp-*", "othercorp-core"));
+        // a `*` elsewhere is a literal.
+        assert!(!skip_matches("my*corp", "mycorp"));
     }
 
     #[test]

@@ -2,6 +2,29 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates are KST (UTC+9).
 
+## [Unreleased]
+
+### Added
+
+- `--format spdx` prints an SPDX 2.3 JSON SBOM. `licenseConcluded` is what the accepted policy picked and `licenseDeclared` the crate's own expression, rebuilt in canonical spelling so the legacy forms crates.io still carries (`MIT/Apache-2.0`) do not fail a validator. Every `LicenseRef-*` carries its full text in `hasExtractedLicensingInfos` -- the one place SPDX takes a license body, since a listed id implies its own. `documentNamespace` is derived from the package name instead of a fresh uuid, and `creationInfo.created` honours `SOURCE_DATE_EPOCH`, so the document can be byte-identical across runs.
+- `skip` in tribute.toml drops crates from the attribution by name, with a trailing `*` for a prefix (`skip = ["mycorp-*"]`). It covers first-party code that *is* published to crates.io, which `skip-private` cannot recognize; like `skip-private`, the skipped crates' own dependencies are still walked and attributed. A `skip` entry matching no crate warns, like the other policy entries.
+- `features`, `all-features`, `no-default-features`, and `filter-platform` can be set in tribute.toml. The flags that shape the resolve had to be repeated on every command line, so a `cargo tribute --all-features` write and a plain `cargo tribute --check` in CI disagreed about the tree and the check failed. Command-line flags and config entries union.
+- `--include-dev`, `--include-build`, `--skip-private`, and `--skip-proc-macros` turn the config booleans of the same name on for one run, so a one-off view needs no config edit.
+- `--audit` reports crates that ship no license file at all, which is why no copyright notice could be harvested: named individually when the crate declares no `authors` either (nothing could be attributed), and as a count otherwise.
+- The `--json` report carries a `schema` number and the tool name and version, so a consumer can refuse a shape it does not know.
+- `rust-version = "1.91"` (set by the dependencies -- `cargo-platform` via `cargo_metadata` -- not by this crate's edition). An older toolchain now says so up front instead of failing deep in a dependency, and CI checks the declared version still builds.
+
+### Changed
+
+- `LICENSES/` now also holds the workspace members' own license texts. It is REUSE's folder for every license used in the project, not only the third-party ones; own licenses stay out of `THIRD-PARTY.md`, the notices document, and the SBOMs, which describe third-party code. Every leaf of a member's expression contributes a text, not the `OR` pick, since a dual-licensed crate offers both.
+- `--audit` scans crates in parallel; a ~600-crate tree went from about nine seconds to two. The report order is unchanged.
+- A crate with no `license` field now has its shipped license file named in the error, and a build with the `audit` feature adds the id that file matches plus the `[[clarify]]` entry to paste. Previously the message only said a `[[clarify]]` entry was needed.
+- The dogfood `--check` in CI runs with `--locked`, as the README tells CI to.
+
+### Fixed
+
+- A `LICENSES/<id>.txt` covering the project's own sources is no longer deleted. Orphan cleanup removes any SPDX-named text no dependency uses, so in a REUSE project a hand-placed `LICENSES/Apache-2.0.txt` was deleted by a run and then failed the next `--check` with exit 2 when restored.
+
 ## [0.9.0] - 2026-07-16
 
 ### Added

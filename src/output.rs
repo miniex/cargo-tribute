@@ -1,4 +1,4 @@
-//! render the attribution (THIRD-PARTY.md, json, text, cyclonedx) and detect stale
+//! render the attribution (THIRD-PARTY.md, json, text, cyclonedx, spdx) and detect stale
 //! outputs for --check.
 
 use crate::config::Extra;
@@ -7,6 +7,7 @@ use crate::policy::canonical_text;
 use cargo_metadata::semver::Version;
 use cargo_metadata::{Package, PackageId};
 use serde::Serialize;
+use spdx::expression::{ExprNode, Operator};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -18,8 +19,9 @@ pub fn io<T>(path: &Path, r: std::io::Result<T>) -> Result<T, String> {
 
 // a LICENSES/<id>.txt cargo-tribute could write that is no longer used: the stem is
 // an SPDX license/exception id, or a LicenseRef-* copied from [[license-text]]. a
-// .txt with any other stem is hand-added and left alone.
-pub fn is_stale_license(path: &Path, texts: &BTreeMap<&str, String>) -> bool {
+// .txt with any other stem is hand-added and left alone. `texts` is every text the folder
+// should hold, our own licenses included.
+pub fn is_stale_license(path: &Path, texts: &BTreeMap<String, String>) -> bool {
     path.extension().is_some_and(|x| x == "txt")
         && path
             .file_stem()
@@ -61,12 +63,24 @@ pub struct Resolution<'a> {
     pub extras: &'a BTreeMap<&'a PackageId, Extras>,
 }
 
+// bumped when a field is removed or changes meaning, so a consumer can refuse a shape it
+// does not know. a new field does not bump it.
+const JSON_SCHEMA: u32 = 1;
+
 #[derive(Serialize)]
 struct Report<'a> {
+    schema: u32,
+    tool: Tool<'a>,
     licenses: Vec<&'a str>,   // license ids used, with a text in the LICENSES dir
     exceptions: Vec<&'a str>, // WITH-exception ids used
     crates: Vec<CrateEntry<'a>>,
     extras: Vec<ExtraEntry<'a>>, // [[extra]] entries, attributed like crates
+}
+
+#[derive(Serialize)]
+struct Tool<'a> {
+    name: &'a str,
+    version: &'a str,
 }
 
 #[derive(Serialize)]
@@ -110,6 +124,8 @@ pub fn render_json(r: &Resolution) -> Result<String, String> {
         })
         .collect();
     let report = Report {
+        schema: JSON_SCHEMA,
+        tool: Tool { name: "cargo-tribute", version: env!("CARGO_PKG_VERSION") },
         // crate licenses and [[extra]] licenses alike; BTreeSet dedups and sorts.
         licenses: r
             .by_license
@@ -149,7 +165,7 @@ fn matches_output(disk: Option<String>, want: &str) -> bool {
 // workspace (a scoped -p run is report-only), so orphan scanning is unconditional.
 pub fn stale_outputs(
     licenses_dir: &Path,
-    texts: &BTreeMap<&str, String>,
+    texts: &BTreeMap<String, String>,
     notices_dir: &Path,
     notices: &BTreeMap<String, String>,
     manifest_path: &Path,
@@ -474,6 +490,189 @@ pub fn render_cyclonedx(r: &Resolution, texts: &BTreeMap<&str, String>) -> Resul
     serde_json::to_string_pretty(&bom).map_err(|e| e.to_string())
 }
 
+// the expression in canonical spelling, rebuilt from the parse, so the legacy forms
+// crates.io carries ("MIT/Apache-2.0") come out valid SPDX 2.3. None if it will not parse.
+fn canonical_expression(expr: &str) -> Option<String> {
+    let parsed = spdx::Expression::parse_mode(expr, spdx::ParseMode::LAX).ok()?;
+    // the parse is postfix; fold it back to infix. AND binds tighter, so an OR under one
+    // keeps its parens.
+    let mut stack: Vec<(String, Option<Operator>)> = Vec::new();
+    for node in parsed.iter() {
+        match node {
+            ExprNode::Req(r) => stack.push((r.req.to_string(), None)),
+            ExprNode::Op(op) => {
+                let (b, b_op) = stack.pop()?;
+                let (a, a_op) = stack.pop()?;
+                let wrap = |s: String, inner: Option<Operator>| match (op, inner) {
+                    (Operator::And, Some(Operator::Or)) => format!("({s})"),
+                    _ => s,
+                };
+                let joiner = match op {
+                    Operator::And => " AND ",
+                    Operator::Or => " OR ",
+                };
+                stack.push((format!("{}{joiner}{}", wrap(a, a_op), wrap(b, b_op)), Some(*op)));
+            }
+        }
+    }
+    (stack.len() == 1).then(|| stack.pop().expect("checked").0)
+}
+
+// "1970-01-01T00:00:00Z" from a unix timestamp. SPDX requires creationInfo.created and
+// there is no date crate here; the civil-date math is Howard Hinnant's.
+fn iso8601(secs: u64) -> String {
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (h, min, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
+}
+
+// SOURCE_DATE_EPOCH when set, so a build that wants a byte-identical SBOM can pin the one
+// field that would otherwise move.
+fn created() -> String {
+    let secs = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()))
+        .unwrap_or(0);
+    iso8601(secs)
+}
+
+// an SPDXID takes only letters, digits, '.' and '-', which crate names ('_') and versions
+// ('+' build metadata) break; anything else folds to '-'. `seen` breaks the ties that
+// folding creates.
+fn spdx_id(prefix: &str, name: &str, seen: &mut BTreeSet<String>) -> String {
+    let cleaned: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect();
+    let base = format!("SPDXRef-{prefix}-{cleaned}");
+    let mut id = base.clone();
+    let mut n = 1;
+    while !seen.insert(id.clone()) {
+        n += 1;
+        id = format!("{base}-{n}");
+    }
+    id
+}
+
+// an SPDX 2.3 JSON SBOM. licenseConcluded is what the policy picked, licenseDeclared the
+// crate's own expression. a LicenseRef-* carries its text in hasExtractedLicensingInfos,
+// the only place SPDX takes a body -- a listed id implies its own.
+pub fn render_spdx(r: &Resolution, texts: &BTreeMap<&str, String>, doc_name: &str) -> Result<String, String> {
+    let mut ids = BTreeSet::new();
+    let mut packages: Vec<serde_json::Value> = Vec::new();
+    let mut described: Vec<String> = Vec::new();
+
+    for id in r.deps {
+        let Some(&pkg) = r.pkg_of.get(id) else { continue };
+        let spdxid = spdx_id("Package", &format!("{}-{}", pkg.name, pkg.version), &mut ids);
+        let registry = pkg.source.as_ref().is_some_and(|s| s.is_crates_io());
+        let mut p = serde_json::json!({
+            "SPDXID": spdxid,
+            "name": pkg.name.as_ref() as &str,
+            "versionInfo": pkg.version.to_string(),
+            // no file-level analysis, so no packageVerificationCode either.
+            "filesAnalyzed": false,
+            "downloadLocation": if registry {
+                format!("https://crates.io/api/v1/crates/{}/{}/download", pkg.name, pkg.version)
+            } else {
+                "NOASSERTION".into()
+            },
+            "licenseConcluded": r
+                .chosen_of
+                .get(id)
+                .map(|c| c.iter().cloned().collect::<Vec<_>>().join(" AND "))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "NOASSERTION".into()),
+            "licenseDeclared": r
+                .effective
+                .get(id)
+                .and_then(|e| canonical_expression(e))
+                .unwrap_or_else(|| "NOASSERTION".into()),
+            "copyrightText": r.extras.get(id).and_then(cdx_copyright).unwrap_or_else(|| "NOASSERTION".into()),
+        });
+        if registry {
+            p["externalRefs"] = serde_json::json!([{
+                "referenceCategory": "PACKAGE-MANAGER",
+                "referenceType": "purl",
+                "referenceLocator": format!("pkg:cargo/{}@{}", pkg.name, pkg.version),
+            }]);
+        }
+        if let Some(repo) = &pkg.repository {
+            p["sourceInfo"] = serde_json::json!(format!("repository: {repo}"));
+        }
+        if let Some(d) = &pkg.description {
+            p["description"] = serde_json::json!(d);
+        }
+        described.push(spdxid);
+        packages.push(p);
+    }
+    // [[extra]] entries are packages too, just ones the crate graph cannot see.
+    for (x, chosen) in r.extra_chosen {
+        let spdxid = spdx_id("Extra", &x.name, &mut ids);
+        let mut p = serde_json::json!({
+            "SPDXID": spdxid,
+            "name": x.name,
+            "filesAnalyzed": false,
+            "downloadLocation": x.url.clone().unwrap_or_else(|| "NOASSERTION".into()),
+            "licenseConcluded": chosen.iter().cloned().collect::<Vec<_>>().join(" AND "),
+            "licenseDeclared": canonical_expression(&x.expression).unwrap_or_else(|| "NOASSERTION".into()),
+            "copyrightText": x.copyright.clone().unwrap_or_else(|| "NOASSERTION".into()),
+        });
+        if let Some(n) = &x.notes {
+            p["comment"] = serde_json::json!(n);
+        }
+        described.push(spdxid);
+        packages.push(p);
+    }
+
+    // only ids outside the corpus need a body, and SPDX wants every LicenseRef a package
+    // references declared here.
+    let extracted: Vec<serde_json::Value> = texts
+        .iter()
+        .filter(|(id, _)| canonical_text(id).is_none())
+        .map(|(id, text)| serde_json::json!({ "licenseId": id, "extractedText": text, "name": id }))
+        .collect();
+
+    let relationships: Vec<serde_json::Value> = described
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "spdxElementId": "SPDXRef-DOCUMENT",
+                "relationshipType": "DESCRIBES",
+                "relatedSpdxElement": id,
+            })
+        })
+        .collect();
+
+    let mut doc = serde_json::json!({
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": doc_name,
+        // deterministic on purpose, like the omitted CycloneDX serialNumber: same tree,
+        // same namespace, not a fresh uuid per run.
+        "documentNamespace": format!("https://spdx.org/spdxdocs/cargo-tribute/{doc_name}"),
+        "creationInfo": {
+            "created": created(),
+            "creators": [concat!("Tool: cargo-tribute-", env!("CARGO_PKG_VERSION"))],
+        },
+        "packages": packages,
+        "relationships": relationships,
+    });
+    if !extracted.is_empty() {
+        doc["hasExtractedLicensingInfos"] = serde_json::Value::Array(extracted);
+    }
+    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,8 +685,8 @@ mod tests {
         fs::create_dir_all(&lic).unwrap();
         fs::create_dir_all(&not).unwrap();
         let manifest_path = dir.join("THIRD-PARTY.md");
-        let mut texts: BTreeMap<&str, String> = BTreeMap::new();
-        texts.insert("MIT", "MIT TEXT".into());
+        let mut texts: BTreeMap<String, String> = BTreeMap::new();
+        texts.insert("MIT".into(), "MIT TEXT".into());
         let mut notices: BTreeMap<String, String> = BTreeMap::new();
         notices.insert("dep-1.0.0".into(), "DEP NOTICE".into());
 
@@ -544,6 +743,43 @@ mod tests {
         assert!(is_stale_notice(Path::new("N/dep-1.0.0-rc.1.txt"), &notices));
         // a bare-word pre-release is treated as hand-added, not deleted.
         assert!(!is_stale_notice(Path::new("N/meeting-1.0.0-agenda.txt"), &notices));
+    }
+
+    #[test]
+    fn canonical_expression_normalizes_legacy_spellings() {
+        let c = |s: &str| canonical_expression(s).unwrap();
+        // none of these three spellings is valid SPDX 2.3; all come out canonical.
+        assert_eq!(c("MIT/Apache-2.0"), "MIT OR Apache-2.0");
+        assert_eq!(c("MIT or Apache-2.0"), "MIT OR Apache-2.0");
+        assert_eq!(c("MIT/apache2"), "MIT OR Apache-2.0");
+        assert_eq!(c("Apache-2.0 WITH LLVM-exception"), "Apache-2.0 WITH LLVM-exception");
+        // AND binds tighter, so an OR operand under it keeps its parentheses.
+        assert_eq!(c("(MIT OR Apache-2.0) AND Unicode-3.0"), "(MIT OR Apache-2.0) AND Unicode-3.0");
+        assert_eq!(c("MIT AND Unicode-3.0"), "MIT AND Unicode-3.0");
+        assert_eq!(c("LicenseRef-weird"), "LicenseRef-weird");
+        assert!(canonical_expression("MIT AND").is_none());
+    }
+
+    #[test]
+    fn iso8601_formats_a_unix_timestamp() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z"); // a leap day
+    }
+
+    #[test]
+    fn spdx_ids_are_valid_and_unique() {
+        let mut seen = BTreeSet::new();
+        // '_' and '+' are not allowed in an SPDXID; both fold to '-'.
+        assert_eq!(spdx_id("Package", "serde_json-1.0.0", &mut seen), "SPDXRef-Package-serde-json-1.0.0");
+        assert_eq!(spdx_id("Package", "toml-1.1.3+spec-1.1.0", &mut seen), "SPDXRef-Package-toml-1.1.3-spec-1.1.0");
+        // two names that sanitize alike stay distinct.
+        assert_eq!(spdx_id("Package", "serde-json-1.0.0", &mut seen), "SPDXRef-Package-serde-json-1.0.0-2");
+        let id = spdx_id("Extra", "zlib (bundled in libz-sys)", &mut seen);
+        assert_eq!(id, "SPDXRef-Extra-zlib--bundled-in-libz-sys-");
+        assert!(id.strip_prefix("SPDXRef-").is_some_and(|s| {
+            !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        }));
     }
 
     #[test]

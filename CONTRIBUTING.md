@@ -11,6 +11,10 @@ cargo clippy --all-targets --all-features    # must be clean
 cargo fmt
 ```
 
+The `rust-version` in `Cargo.toml` is the supported minimum, and CI checks that toolchain
+still builds. It is set by the dependencies rather than by anything here, so raising a
+dependency can raise it -- bump `rust-version` in the same pull request when that happens.
+
 Run the tool against a real tree while developing:
 
 ```
@@ -24,13 +28,20 @@ License and exception texts come from the `spdx` crate, so there are no text fil
 ## Code layout
 
 - `src/main.rs` -- CLI args and the `run()` orchestration
-- `src/config.rs` -- tribute.toml: accepted list, clarify/exception entries, output paths
+- `src/config.rs` -- tribute.toml: accepted list, clarify/exception entries, skip list, forwarded cargo flags, output paths
 - `src/policy.rs` -- SPDX expression evaluation against the accepted set
 - `src/harvest.rs` -- copyright lines and NOTICE bodies from the crate sources
-- `src/output.rs` -- rendering (THIRD-PARTY.md, json, text, cyclonedx) and the `--check` staleness scan
+- `src/output.rs` -- rendering (THIRD-PARTY.md, json, text, cyclonedx, spdx) and the `--check` staleness scan
 - `src/audit.rs` -- `--audit`: declared licenses vs the license files crates ship
 
 Unit tests live in each module's `tests` submodule; the end-to-end tests in `tests/cli.rs`.
+
+## Adding a tribute.toml key
+
+The config surface is documented in two hand-kept copies -- `AFTER_HELP` (what `--help`
+prints) and `INIT_TEMPLATE` (what `cargo tribute init` scaffolds), both in `src/main.rs`.
+A new key has to be added to both and to the `KEYS` list in that file's
+`help_and_init_template_cover_every_config_key` test, which fails otherwise.
 
 ## License resolution
 

@@ -19,8 +19,21 @@ jobs:
       # --all-features so the opt-in --audit code (spdx detection) is linted and tested too
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
-      # dogfood with the default (lean) features: the committed output stays current
-      - run: cargo run -- --check
+      # dogfood with the default (lean) features: the committed output stays current.
+      # --locked as the README tells CI to run it, so a stale lockfile fails here too.
+      - run: cargo run -- --locked --check
+
+  # rust-version in Cargo.toml is a promise; check that toolchain still builds.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install the declared rust-version
+        run: |
+          msrv=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+      - run: cargo check --all-features --locked
 
   # release binaries ship for windows; test there too (also exercises the CRLF
   # tolerance, since the runner's git checks out with autocrlf).

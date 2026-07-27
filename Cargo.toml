@@ -2,6 +2,9 @@
 name = "cargo-tribute"
 version = "0.9.0"
 edition = "2024"
+# set by the dependencies, not the edition: cargo-platform (via cargo_metadata) needs 1.91.
+# without this, an older toolchain fails deep in a dependency instead of saying so here.
+rust-version = "1.91"
 description = "Generate a REUSE-style LICENSES/ folder and third-party attribution from a Cargo dependency tree."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/miniex/cargo-tribute"

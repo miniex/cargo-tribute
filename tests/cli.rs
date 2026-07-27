@@ -11,6 +11,20 @@ fn write(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
+// the MIT body, close enough to the corpus text to be detected; used by the audit tests.
+#[cfg(feature = "audit")]
+const MIT_TEXT: &str = "MIT License\n\nCopyright (c) 2024 Dep Author\n\nPermission is hereby granted, free of \
+     charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), \
+     to deal in the Software without restriction, including without limitation the rights to use, copy, modify, \
+     merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the \
+     Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this \
+     permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS \
+     PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE \
+     WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE \
+     AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF \
+     CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER \
+     DEALINGS IN THE SOFTWARE.\n";
+
 fn tribute(manifest: &Path, extra: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_cargo-tribute")).arg("--manifest-path").arg(manifest).args(extra).output().unwrap()
 }
@@ -451,6 +465,10 @@ fn json_reports_bypass_the_policy_gate() {
     assert!(out.status.success(), "--json must report despite the policy: {}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not in the accepted set"));
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // the shape carries its own version.
+    assert_eq!(report["schema"], 1);
+    assert_eq!(report["tool"]["name"], "cargo-tribute");
+    assert!(report["tool"]["version"].as_str().is_some_and(|v| !v.is_empty()));
     assert_eq!(report["crates"][0]["name"], "dep");
     assert_eq!(report["crates"][0]["expression"], "GPL-3.0-only");
     assert_eq!(report["crates"][0]["licenses"], serde_json::json!([]), "no resolved licenses");
@@ -482,6 +500,265 @@ fn zero_deps_leaves_no_licenses_dir() {
     assert!(!dir.join("app/LICENSES").exists(), "no empty LICENSES dir");
     assert!(!dir.join("app/NOTICES").exists(), "no empty NOTICES dir");
     assert!(tribute(&manifest_path, &["--check"]).status.success());
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn own_license_text_is_written_and_kept() {
+    // app is Apache-2.0, its only dep is MIT: nothing in the tree reaches Apache-2.0, so
+    // orphan cleanup used to delete the text covering our own sources. it must be written,
+    // survive a second run, and not read as stale.
+    let dir = std::env::temp_dir().join(format!("tribute-own-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    write(
+        &dir.join("dep/Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n",
+    );
+    write(&dir.join("dep/src/lib.rs"), "");
+    write(
+        &dir.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\nlicense = \"Apache-2.0\"\n\n\
+         [dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write(&dir.join("app/src/main.rs"), "fn main() {}\n");
+    let manifest_path = dir.join("app/Cargo.toml");
+
+    assert!(tribute(&manifest_path, &[]).status.success());
+    let own = dir.join("app/LICENSES/Apache-2.0.txt");
+    assert!(own.exists(), "the workspace's own license text must be written");
+    assert!(dir.join("app/LICENSES/MIT.txt").exists());
+    // ours is not third-party, so it stays out of the manifest.
+    let manifest = fs::read_to_string(dir.join("app/THIRD-PARTY.md")).unwrap();
+    assert!(!manifest.contains("## Apache-2.0"), "own license must not be attributed as a dependency:\n{manifest}");
+
+    // a second run must not sweep it up as an orphan.
+    assert!(tribute(&manifest_path, &[]).status.success());
+    assert!(own.exists(), "orphan cleanup deleted the project's own license text");
+    assert!(tribute(&manifest_path, &["--check"]).status.success(), "own license text read as stale");
+
+    // gated like any other text: tampering fails --check, a rewrite repairs it.
+    fs::write(&own, "stale\n").unwrap();
+    assert_eq!(tribute(&manifest_path, &["--check"]).status.code(), Some(2));
+    assert!(tribute(&manifest_path, &[]).status.success());
+    assert!(tribute(&manifest_path, &["--check"]).status.success());
+
+    // a dual-licensed member gives both texts, not the OR pick.
+    let toml = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(&manifest_path, toml.replace("\"Apache-2.0\"", "\"MIT OR Apache-2.0\"")).unwrap();
+    assert!(tribute(&manifest_path, &[]).status.success());
+    assert!(own.exists() && dir.join("app/LICENSES/MIT.txt").exists());
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn skip_drops_named_crates_but_walks_their_deps() {
+    // `mycorp-core` is first-party but on crates.io, so skip-private cannot spot it. a
+    // `skip` entry drops it while its own dependency stays attributed.
+    let dir = std::env::temp_dir().join(format!("tribute-skip-name-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for name in ["mycorp-core", "mycorp-util", "vendor-dep"] {
+        write(
+            &dir.join(format!("{name}/Cargo.toml")),
+            &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n"),
+        );
+        write(&dir.join(format!("{name}/src/lib.rs")), "");
+    }
+    // mycorp-core depends on vendor-dep; skipping it must not hide vendor-dep.
+    write(
+        &dir.join("mycorp-core/Cargo.toml"),
+        "[package]\nname = \"mycorp-core\"\nversion = \"1.0.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n\
+         [dependencies]\nvendor-dep = { path = \"../vendor-dep\" }\n",
+    );
+    write(
+        &dir.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\n\
+         mycorp-core = { path = \"../mycorp-core\" }\nmycorp-util = { path = \"../mycorp-util\" }\n",
+    );
+    write(&dir.join("app/src/main.rs"), "fn main() {}\n");
+    let manifest_path = dir.join("app/Cargo.toml");
+
+    // an exact name drops that crate only.
+    write(&dir.join("app/tribute.toml"), "skip = [\"mycorp-core\"]\n");
+    assert!(tribute(&manifest_path, &[]).status.success());
+    let manifest = fs::read_to_string(dir.join("app/THIRD-PARTY.md")).unwrap();
+    assert!(!manifest.contains("mycorp-core"), "skipped crate must not be attributed:\n{manifest}");
+    assert!(manifest.contains("vendor-dep 1.0.0"), "a skipped crate's deps are still walked:\n{manifest}");
+    assert!(manifest.contains("mycorp-util 1.0.0"), "manifest:\n{manifest}");
+
+    // a trailing `*` covers the family.
+    write(&dir.join("app/tribute.toml"), "skip = [\"mycorp-*\"]\n");
+    assert!(tribute(&manifest_path, &[]).status.success());
+    let manifest = fs::read_to_string(dir.join("app/THIRD-PARTY.md")).unwrap();
+    assert!(!manifest.contains("mycorp-"), "the wildcard must cover the family:\n{manifest}");
+    assert!(manifest.contains("vendor-dep 1.0.0"), "manifest:\n{manifest}");
+
+    // matching nothing is a typo; warn like the other policy entries.
+    write(&dir.join("app/tribute.toml"), "skip = [\"nosuchcrate\"]\n");
+    let out = tribute(&manifest_path, &[]);
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("skip entry 'nosuchcrate' matched no dependency"), "stderr:\n{stderr}");
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn format_spdx_emits_a_valid_document() {
+    let dir = std::env::temp_dir().join(format!("tribute-spdx-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    write(
+        &dir.join("dep/Cargo.toml"),
+        "[package]\nname = \"dep_crate\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\
+         license = \"MIT/Apache-2.0\"\nrepository = \"https://example.com/dep\"\n",
+    );
+    write(&dir.join("dep/src/lib.rs"), "");
+    write(&dir.join("dep/LICENSE"), "Copyright (c) 2024 Dep Author\n");
+    write(
+        &dir.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ndep_crate = { path = \"../dep\" }\n",
+    );
+    write(&dir.join("app/src/main.rs"), "fn main() {}\n");
+    write(&dir.join("app/weird.txt"), "the weird license text\n");
+    write(
+        &dir.join("app/tribute.toml"),
+        "accepted = [\"MIT\", \"Apache-2.0\", \"LicenseRef-weird\"]\n\n\
+         [[extra]]\nname = \"zlib (bundled in libz-sys)\"\nexpression = \"LicenseRef-weird\"\n\
+         url = \"https://zlib.net\"\n\n\
+         [[license-text]]\nid = \"LicenseRef-weird\"\nfile = \"weird.txt\"\n",
+    );
+    let manifest_path = dir.join("app/Cargo.toml");
+
+    let out = tribute(&manifest_path, &["--format", "spdx"]);
+    assert!(out.status.success(), "spdx failed: {}", String::from_utf8_lossy(&out.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("spdx output must be valid JSON");
+    assert_eq!(doc["spdxVersion"], "SPDX-2.3");
+    assert_eq!(doc["dataLicense"], "CC0-1.0");
+    assert_eq!(doc["SPDXID"], "SPDXRef-DOCUMENT");
+    assert_eq!(doc["name"], "app");
+    assert!(doc["creationInfo"]["created"].as_str().unwrap().ends_with('Z'));
+    assert!(doc["creationInfo"]["creators"][0].as_str().unwrap().starts_with("Tool: cargo-tribute-"));
+
+    let pkg = &doc["packages"][0];
+    assert_eq!(pkg["name"], "dep_crate");
+    assert_eq!(pkg["versionInfo"], "1.0.0");
+    assert_eq!(pkg["filesAnalyzed"], false);
+    // the OR pick is the conclusion; the declared one is normalized, since a validator
+    // would reject the legacy `/`.
+    assert_eq!(pkg["licenseConcluded"], "MIT");
+    assert_eq!(pkg["licenseDeclared"], "MIT OR Apache-2.0");
+    assert_eq!(pkg["copyrightText"], "Copyright (c) 2024 Dep Author");
+    // a path dep has no registry download location and no purl.
+    assert_eq!(pkg["downloadLocation"], "NOASSERTION");
+    assert!(pkg["externalRefs"].is_null());
+    // '_' is not legal in an SPDXID.
+    let spdxid = pkg["SPDXID"].as_str().unwrap();
+    assert!(!spdxid.contains('_'), "SPDXID must be sanitized: {spdxid}");
+
+    // every package is DESCRIBES-related to the document, the [[extra]] included.
+    let described: Vec<&str> =
+        doc["relationships"].as_array().unwrap().iter().map(|r| r["relatedSpdxElement"].as_str().unwrap()).collect();
+    assert_eq!(described.len(), doc["packages"].as_array().unwrap().len());
+    assert!(described.contains(&spdxid));
+
+    // a non-corpus id carries its full text; that is the only place SPDX takes a body.
+    let extracted = &doc["hasExtractedLicensingInfos"][0];
+    assert_eq!(extracted["licenseId"], "LicenseRef-weird");
+    assert_eq!(extracted["extractedText"], "the weird license text\n");
+
+    // nothing is written, and SOURCE_DATE_EPOCH pins the one field that would move.
+    assert!(!dir.join("app/THIRD-PARTY.md").exists());
+    let pinned = Command::new(env!("CARGO_BIN_EXE_cargo-tribute"))
+        .arg("--manifest-path")
+        .arg(&manifest_path)
+        .args(["--format", "spdx"])
+        .env("SOURCE_DATE_EPOCH", "1700000000")
+        .output()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&pinned.stdout).unwrap();
+    assert_eq!(doc["creationInfo"]["created"], "2023-11-14T22:13:20Z");
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn no_license_field_names_the_file_the_crate_ships() {
+    // a crate using `license-file` still fails the policy, but the message must name the
+    // file so the entry can be written without opening the crate source.
+    let dir = std::env::temp_dir().join(format!("tribute-licfile-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    write(
+        &dir.join("dep/Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\nlicense-file = \"LICENSE.txt\"\n",
+    );
+    write(&dir.join("dep/src/lib.rs"), "");
+    write(&dir.join("dep/LICENSE.txt"), "MIT License\n\nCopyright (c) 2024 X\n");
+    write(
+        &dir.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write(&dir.join("app/src/main.rs"), "fn main() {}\n");
+    let manifest_path = dir.join("app/Cargo.toml");
+
+    let out = tribute(&manifest_path, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LICENSE.txt"), "the shipped license file must be named:\n{stderr}");
+    assert!(stderr.contains("[[clarify]]"), "stderr:\n{stderr}");
+
+    // neither a license field nor a license file says so.
+    write(&dir.join("dep/Cargo.toml"), "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\n");
+    fs::remove_file(dir.join("dep/LICENSE.txt")).unwrap();
+    let out = tribute(&manifest_path, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no license field and no license file"));
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn config_and_flags_both_set_the_resolve_options() {
+    // the flags that shape the tree can live in tribute.toml, so a run and the --check
+    // that gates it agree without repeating them. a flag can also turn a config bool on.
+    let dir = std::env::temp_dir().join(format!("tribute-flags-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for name in ["optdep", "devdep"] {
+        write(
+            &dir.join(format!("{name}/Cargo.toml")),
+            &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n"),
+        );
+        write(&dir.join(format!("{name}/src/lib.rs")), "");
+    }
+    write(
+        &dir.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\noptdep = { path = \"../optdep\", optional = true }\n\n\
+         [dev-dependencies]\ndevdep = { path = \"../devdep\" }\n\n[features]\nextra = [\"optdep\"]\n",
+    );
+    write(&dir.join("app/src/main.rs"), "fn main() {}\n");
+    let manifest_path = dir.join("app/Cargo.toml");
+
+    // features from the config: the write and a bare --check see the same tree.
+    write(&dir.join("app/tribute.toml"), "features = [\"extra\"]\n");
+    assert!(tribute(&manifest_path, &[]).status.success());
+    let manifest = fs::read_to_string(dir.join("app/THIRD-PARTY.md")).unwrap();
+    assert!(manifest.contains("optdep 1.0.0"), "config features must be forwarded:\n{manifest}");
+    assert!(tribute(&manifest_path, &["--check"]).status.success(), "--check must inherit the config features");
+
+    // --include-dev turns the config bool on for one run.
+    let out = tribute(&manifest_path, &["--include-dev", "--json"]);
+    assert!(out.status.success(), "--include-dev failed: {}", String::from_utf8_lossy(&out.stderr));
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("devdep"), "--include-dev must attribute the dev dep:\n{report}");
+    // without the flag it is still skipped.
+    let out = tribute(&manifest_path, &["--json"]);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("devdep"));
+
+    // --skip-private drops the path deps, like the config key.
+    let out = tribute(&manifest_path, &["--skip-private", "--json"]);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("optdep"));
 
     fs::remove_dir_all(&dir).ok();
 }
@@ -624,26 +901,51 @@ fn audit_flags_a_mismatched_license_file() {
     let dir = std::env::temp_dir().join(format!("tribute-audit-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let manifest_path = write_app(&dir, "Zlib");
-    write(
-        &dir.join("dep/LICENSE"),
-        "MIT License\n\nCopyright (c) 2024 Dep Author\n\nPermission is hereby granted, free of charge, to any \
-         person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal \
-         in the Software without restriction, including without limitation the rights to use, copy, modify, \
-         merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to \
-         whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright \
-         notice and this permission notice shall be included in all copies or substantial portions of the \
-         Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, \
-         INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND \
-         NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR \
-         OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN \
-         CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n",
-    );
+    write(&dir.join("dep/LICENSE"), MIT_TEXT);
 
     let out = tribute(&manifest_path, &["--audit"]);
     assert!(out.status.success(), "audit is advisory and must exit 0");
     let report = String::from_utf8_lossy(&out.stdout);
     assert!(report.contains("matches MIT"), "report:\n{report}");
     assert!(report.contains("declared license is 'Zlib'"), "report:\n{report}");
+
+    // no license file means no copyright notice; with no authors either, there is nothing
+    // to attribute at all.
+    fs::remove_file(dir.join("dep/LICENSE")).unwrap();
+    let out = tribute(&manifest_path, &["--audit"]);
+    assert!(out.status.success());
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("ship no license file and declare no authors"), "report:\n{report}");
+    assert!(report.contains("dep 1.0.0"), "report:\n{report}");
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(feature = "audit")]
+#[test]
+fn no_license_field_suggests_the_detected_clarify_entry() {
+    // with text detection the error names the license the file matches, so the entry can
+    // be pasted straight out.
+    let dir = std::env::temp_dir().join(format!("tribute-suggest-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    write(
+        &dir.join("dep/Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\nlicense-file = \"LICENSE.txt\"\n",
+    );
+    write(&dir.join("dep/src/lib.rs"), "");
+    // the corpus text, so detection is unambiguous.
+    write(&dir.join("dep/LICENSE.txt"), MIT_TEXT);
+    write(
+        &dir.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write(&dir.join("app/src/main.rs"), "fn main() {}\n");
+
+    let out = tribute(&dir.join("app/Cargo.toml"), &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("which matches MIT"), "stderr:\n{stderr}");
+    assert!(stderr.contains("expression = \"MIT\""), "the suggestion must be copy-pasteable:\n{stderr}");
 
     fs::remove_dir_all(&dir).ok();
 }
