@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates are KST (UTC+9).
 
-## [Unreleased]
+## [0.10.0] - 2026-07-27
 
 ### Added
 
@@ -16,14 +16,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Changed
 
-- `LICENSES/` now also holds the workspace members' own license texts. It is REUSE's folder for every license used in the project, not only the third-party ones; own licenses stay out of `THIRD-PARTY.md`, the notices document, and the SBOMs, which describe third-party code. Every leaf of a member's expression contributes a text, not the `OR` pick, since a dual-licensed crate offers both.
+- `LICENSES/` now also holds the workspace members' own license texts. It is REUSE's folder for every license used in the project, not only the third-party ones; own licenses stay out of `THIRD-PARTY.md`, the notices document, and the SBOMs, which describe third-party code. Every leaf of a member's expression contributes a text, not the `OR` pick, since a dual-licensed crate offers both. Re-run `cargo tribute` and commit before your next `--check`: if your own license is not one a dependency already uses, this adds a file.
 - `--audit` scans crates in parallel; a ~600-crate tree went from about nine seconds to two. The report order is unchanged.
 - A crate with no `license` field now has its shipped license file named in the error, and a build with the `audit` feature adds the id that file matches plus the `[[clarify]]` entry to paste. Previously the message only said a `[[clarify]]` entry was needed.
 - The dogfood `--check` in CI runs with `--locked`, as the README tells CI to.
 
 ### Fixed
 
-- An `OR` whose one side is a subset of the other now resolves to the subset, whatever the `accepted` order says: `(MIT AND Apache-2.0) OR Apache-2.0` took on MIT as well, for nothing. Where neither side is a subset the preference order still decides.
+- An `OR` whose one side is a subset of the other now resolves to the subset, whatever the `accepted` order says: `(MIT AND Apache-2.0) OR Apache-2.0` took on MIT as well, for nothing. Where neither side is a subset the preference order still decides. This can change which license a crate is attributed under, so re-run `cargo tribute` to update the output.
 - A `LICENSES/<id>.txt` covering the project's own sources is no longer deleted. Orphan cleanup removes any SPDX-named text no dependency uses, so in a REUSE project a hand-placed `LICENSES/Apache-2.0.txt` was deleted by a run and then failed the next `--check` with exit 2 when restored.
 
 ## [0.9.0] - 2026-07-16
@@ -186,6 +186,7 @@ First release.
 - Flags: `--manifest-path`, `--help`, `--version`.
 - Bundled canonical texts: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, Zlib, Unlicense, Unicode-3.0.
 
+[0.10.0]: https://github.com/miniex/cargo-tribute/releases/tag/v0.10.0
 [0.9.0]: https://github.com/miniex/cargo-tribute/releases/tag/v0.9.0
 [0.8.0]: https://github.com/miniex/cargo-tribute/releases/tag/v0.8.0
 [0.7.0]: https://github.com/miniex/cargo-tribute/releases/tag/v0.7.0

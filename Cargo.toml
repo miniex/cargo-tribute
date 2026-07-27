@@ -1,6 +1,6 @@
 [package]
 name = "cargo-tribute"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 # set by the dependencies, not the edition: cargo-platform (via cargo_metadata) needs 1.91.
 # without this, an older toolchain fails deep in a dependency instead of saying so here.
